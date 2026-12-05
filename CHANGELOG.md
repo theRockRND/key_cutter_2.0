@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.18
+
+### Added
+- Photos get an Adobe Stock CSV too: `Adobe Stock/adobe_stock_photos.csv` (Filename, Title, Keywords, Category, Releases, the same format as for videos), next to `Shutterstock/shutterstock_photos.csv`. Photos and videos have separate Adobe Stock CSVs. iStock has no photo CSV yet (it needs the ESP photo template)
+
 ## 1.1.17
 
 ### Fixed

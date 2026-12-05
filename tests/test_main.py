@@ -653,23 +653,32 @@ class StockSelectionTest(unittest.TestCase):
 
     def test_all_stocks(self):
         thread, files = self.write(main.STOCKS)
-        self.assertEqual(files, ['Adobe Stock/adobe_stock_videos.csv', 'Shutterstock/shutterstock_photos.csv',
+        self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
+                                 'Shutterstock/shutterstock_photos.csv',
                                  'Shutterstock/shutterstock_videos.csv', 'iStock/istock_videos.csv'])
         with open(Path(self.tmp.name) / stock_csv(main.SHUTTERSTOCK_PHOTO_CSV_NAME), newline='', encoding='utf-8') as f:
             rows = list(csv.DictReader(f))
         self.assertEqual([r['Filename'] for r in rows], ['p0.jpg'])
         self.assertEqual(rows[0]['Description'], 'T. D')
 
+    def test_adobe_photo_csv(self):
+        thread, files = self.write(['adobe'], videos=0, photos=2)
+        with open(Path(self.tmp.name) / stock_csv(main.ADOBE_PHOTO_CSV_NAME), newline='', encoding='utf-8') as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([r['Filename'] for r in rows], ['p0.jpg', 'p1.jpg'])
+        self.assertEqual(list(rows[0]), main.ADOBE_CSV_FIELDS)
+        self.assertEqual((rows[0]['Title'], rows[0]['Keywords']), ('T', 'a, b'))
+
     def test_only_selected_stocks(self):
         thread, files = self.write(['shutterstock'])
         self.assertEqual(files, ['Shutterstock/shutterstock_photos.csv', 'Shutterstock/shutterstock_videos.csv'])
         self.assertIn('Video metadata added to Shutterstock/shutterstock_videos.csv (video', '\n'.join(thread.logs))
         thread, files = self.write(['adobe'])
-        self.assertEqual(files, ['Adobe Stock/adobe_stock_videos.csv'])  # photos have no Adobe Stock CSV
+        self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv'])
 
     def test_no_csv_for_kind_without_files(self):
         thread, files = self.write(main.STOCKS, videos=0)
-        self.assertEqual(files, ['Shutterstock/shutterstock_photos.csv'])
+        self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Shutterstock/shutterstock_photos.csv'])
 
     def test_earlier_csvs_are_kept_new_one_is_numbered(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -868,7 +877,8 @@ class BatchProcessingTest(unittest.TestCase):
 
         # Videos are not copied, photo is copied with metadata
         self.assertEqual(output_files(self.output),
-                         ['Adobe Stock/adobe_stock_videos.csv', 'Shutterstock/shutterstock_photos.csv',
+                         ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
+                                 'Shutterstock/shutterstock_photos.csv',
                           'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_videos.csv'])
         self.assertEqual(before, {p.name: p.stat().st_mtime for p in self.input.iterdir()})
 
@@ -931,7 +941,8 @@ class BatchProcessingTest(unittest.TestCase):
 
     def test_istock_not_selected(self):
         thread = self.run_batch(lambda path, info=None: dict(AI_RESPONSE), stocks=['adobe'])
-        self.assertEqual(output_files(self.output), ['Adobe Stock/adobe_stock_videos.csv', 'e_photo.jpg'])
+        self.assertEqual(output_files(self.output), ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
+                          'e_photo.jpg'])
         log = '\n'.join(thread.logs)
         self.assertNotIn('[iStock]', log)
         self.assertNotIn('Country of shoot is empty', log)
@@ -953,7 +964,8 @@ class BatchProcessingTest(unittest.TestCase):
         self.run_batch(lambda path, info=None: dict(AI_RESPONSE))
         thread = self.run_batch(lambda path, info=None: dict(AI_RESPONSE), stocks=['istock'])
         self.assertEqual(output_files(self.output),
-                         ['Adobe Stock/adobe_stock_videos.csv', 'Shutterstock/shutterstock_photos.csv',
+                         ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
+                                 'Shutterstock/shutterstock_photos.csv',
                           'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_videos.csv',
                           'iStock/istock_videos_2.csv'])
         self.assertEqual(len(self.read_csv()), 2)  # earlier CSV is kept as is

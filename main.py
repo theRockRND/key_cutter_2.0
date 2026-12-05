@@ -68,7 +68,7 @@ def save_api_key(api_key):
         print(f"Failed to save API key to keychain: {e}")
         return False
 
-__version__ = "1.1.17"
+__version__ = "1.1.18"
 
 # Local models removed - using only OpenAI API
 
@@ -100,6 +100,8 @@ Analyze the image NOW and return ONLY the JSON object."""
 OPENAI_MODEL = 'gpt-6-luna'
 
 VIDEO_CSV_NAME = 'adobe_stock_videos.csv'
+ADOBE_PHOTO_CSV_NAME = 'adobe_stock_photos.csv'
+ADOBE_CSV_FIELDS = ['Filename', 'Title', 'Keywords', 'Category', 'Releases']
 # iStock (Getty ESP): Templates > Upload and apply
 ISTOCK_VIDEO_CSV_NAME = 'istock_videos.csv'
 # Columns and their order come from the ESP template (csv-templates/istock-MetadataTemplate.csv):
@@ -126,8 +128,8 @@ SHUTTERSTOCK_CATEGORIES = ['Animals/Wildlife', 'Backgrounds/Textures', 'Building
 SHUTTERSTOCK_MAX_CATEGORIES = 2
 # Stock sites a CSV can be made for: key -> name in Settings and of its CSV folder in the output folder
 STOCKS = {'adobe': 'Adobe Stock', 'istock': 'iStock', 'shutterstock': 'Shutterstock'}
-CSV_STOCKS = {VIDEO_CSV_NAME: 'adobe', ISTOCK_VIDEO_CSV_NAME: 'istock', SHUTTERSTOCK_VIDEO_CSV_NAME: 'shutterstock',
-              SHUTTERSTOCK_PHOTO_CSV_NAME: 'shutterstock'}
+CSV_STOCKS = {VIDEO_CSV_NAME: 'adobe', ADOBE_PHOTO_CSV_NAME: 'adobe', ISTOCK_VIDEO_CSV_NAME: 'istock',
+              SHUTTERSTOCK_VIDEO_CSV_NAME: 'shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME: 'shutterstock'}
 
 
 def free_csv_path(folder, csv_name):
@@ -1362,12 +1364,15 @@ class ProcessingThread(QThread):
         self.log_message.emit(f"    [Write] Video metadata added to {added} (video file is not copied)")
     
     def add_photo_csv_row(self, filename, metadata):
-        """Adds a photo to the Shutterstock photo CSV (photo metadata is also written into the file itself)"""
-        if 'shutterstock' not in self.stocks:
+        """Adds a photo to the photo CSVs of the selected stock sites: Adobe Stock and Shutterstock
+        (photo metadata is also written into the file itself). iStock has no photo CSV yet"""
+        names = self.csv_names(videos=False, photos=True)
+        if not names:
             return
         self._photo_rows.append({'filename': filename, 'metadata': metadata})
         self.write_csvs()
-        self.log_message.emit(f"    [Write] Photo metadata added to {self.csv_label(SHUTTERSTOCK_PHOTO_CSV_NAME)}")
+        added = ', '.join(self.csv_label(name) for name in names)
+        self.log_message.emit(f"    [Write] Photo metadata added to {added}")
     
     def csv_names(self, photos=True, videos=True):
         """CSV files of this run: only selected stock sites, only kinds of files that were processed"""
@@ -1375,8 +1380,9 @@ class ProcessingThread(QThread):
         if videos and self._video_rows:
             names += [name for key, name in (('adobe', VIDEO_CSV_NAME), ('istock', ISTOCK_VIDEO_CSV_NAME),
                                              ('shutterstock', SHUTTERSTOCK_VIDEO_CSV_NAME)) if key in self.stocks]
-        if photos and self._photo_rows and 'shutterstock' in self.stocks:
-            names.append(SHUTTERSTOCK_PHOTO_CSV_NAME)
+        if photos and (self._photo_rows or not videos):
+            names += [name for key, name in (('adobe', ADOBE_PHOTO_CSV_NAME), ('shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME))
+                      if key in self.stocks]
         return names
     
     def csv_path(self, csv_name):
@@ -1395,7 +1401,7 @@ class ProcessingThread(QThread):
     
     def write_csvs(self):
         """Writes all rows of this run to the CSVs of the selected stock sites"""
-        adobe = [['Filename', 'Title', 'Keywords', 'Category', 'Releases']]
+        adobe = [ADOBE_CSV_FIELDS]
         istock = [ISTOCK_VIDEO_CSV_FIELDS]
         shutterstock_videos = [SHUTTERSTOCK_CSV_FIELDS]
         for row in self._video_rows:
@@ -1408,10 +1414,13 @@ class ProcessingThread(QThread):
                       'shot speed': self.shot_speed, 'date created': row['created']}
             istock.append([values.get(name, '') for name in ISTOCK_VIDEO_CSV_FIELDS])
             shutterstock_videos.append(shutterstock_row(row['filename'], meta))
+        adobe_photos = [ADOBE_CSV_FIELDS] + [[row['filename'], row['metadata'].get('title', ''),
+                                              row['metadata'].get('keywords', ''), '', ''] for row in self._photo_rows]
         shutterstock_photos = [SHUTTERSTOCK_CSV_FIELDS] + [shutterstock_row(row['filename'], row['metadata'])
                                                             for row in self._photo_rows]
         # iStock and Shutterstock: line endings as in their templates (\n)
-        tables = {VIDEO_CSV_NAME: (adobe, '\r\n'), ISTOCK_VIDEO_CSV_NAME: (istock, '\n'),
+        tables = {VIDEO_CSV_NAME: (adobe, '\r\n'), ADOBE_PHOTO_CSV_NAME: (adobe_photos, '\r\n'),
+                  ISTOCK_VIDEO_CSV_NAME: (istock, '\n'),
                   SHUTTERSTOCK_VIDEO_CSV_NAME: (shutterstock_videos, '\n'),
                   SHUTTERSTOCK_PHOTO_CSV_NAME: (shutterstock_photos, '\n')}
         for csv_name in self.csv_names():
