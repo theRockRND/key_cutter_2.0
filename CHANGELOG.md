@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.20
+
+### Added
+- Photos: a title repeated by several photos is replaced for every photo after the first (the AI writes a different one), as for videos. The new title is also written into the photo file and goes to all CSVs; see `[Recheck]` in the log
+- Without `exiftool` the log warns once at the start and once at the end of the run (IPTC is not written into photos, only EXIF; `brew install exiftool`) instead of a note under every photo
+
+### Changed
+- `created date` in the iStock photo CSV has the EXIF shooting time and zone: `2026-12-03 03:33 +01:00` (ESP took `00:00` for every photo before). Without EXIF the date from the file name (`MM/DD/YYYY`) or today's date is used as before
+
 ## 1.1.19
 
 ### Added

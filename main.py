@@ -68,7 +68,7 @@ def save_api_key(api_key):
         print(f"Failed to save API key to keychain: {e}")
         return False
 
-__version__ = "1.1.19"
+__version__ = "1.1.20"
 
 # Local models removed - using only OpenAI API
 
@@ -134,6 +134,15 @@ SHUTTERSTOCK_MAX_CATEGORIES = 2
 STOCKS = {'adobe': 'Adobe Stock', 'istock': 'iStock', 'shutterstock': 'Shutterstock'}
 CSV_STOCKS = {VIDEO_CSV_NAME: 'adobe', ADOBE_PHOTO_CSV_NAME: 'adobe', ISTOCK_VIDEO_CSV_NAME: 'istock',
               ISTOCK_PHOTO_CSV_NAME: 'istock', SHUTTERSTOCK_VIDEO_CSV_NAME: 'shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME: 'shutterstock'}
+
+
+def exiftool_available():
+    """exiftool writes IPTC into photos; without it only EXIF is written"""
+    return shutil.which('exiftool') is not None
+
+
+EXIFTOOL_WARNING = ("exiftool not found: IPTC is not written into the photos, only EXIF (some programs and stock "
+                    "sites may not see title and keywords in the files). Install: brew install exiftool")
 
 
 def free_csv_path(folder, csv_name):
@@ -204,15 +213,19 @@ def shoot_date_from_filename(filename):
 
 
 def photo_shoot_date(path, filename=''):
-    """Shooting date of a photo as MM/DD/YYYY: EXIF DateTimeOriginal (DateTime if there is none),
-    else the date in the file name, '' if neither is there"""
+    """Shooting date of a photo for the iStock CSV: EXIF DateTimeOriginal (DateTime if there is none) as
+    'YYYY-MM-DD HH:MM +HH:MM' (the zone from OffsetTimeOriginal; without it ESP takes the browser zone).
+    Without EXIF: the date in the file name as MM/DD/YYYY, '' if neither is there"""
     try:
         with Image.open(path) as img:
             exif = img.getexif()
-            raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)
-        date = datetime.strptime(str(raw)[:10], '%Y:%m:%d')
-        if date <= datetime.now():
-            return date.strftime('%m/%d/%Y')
+            ifd = exif.get_ifd(0x8769)
+            raw = ifd.get(36867) or exif.get(306)
+            offset = str(ifd.get(36880) or '').strip() if ifd.get(36867) else ''
+        moment = datetime.strptime(str(raw)[:19], '%Y:%m:%d %H:%M:%S')
+        if moment <= datetime.now():
+            zone = f" {offset}" if re.fullmatch(r'[+-]\d{2}:\d{2}', offset) else ''
+            return moment.strftime('%Y-%m-%d %H:%M') + zone
     except Exception:
         pass
     return shoot_date_from_filename(filename or Path(path).name)
@@ -347,7 +360,9 @@ class ProcessingThread(QThread):
         self._esp_answer = None
         self._esp_answered = threading.Event()
         self.stocks = set(stocks)  # Stock sites to make CSVs for (keys of STOCKS)
-        self._photo_rows = []  # Photo CSV rows (Shutterstock): filename, metadata
+        self._photo_rows = []  # Photo CSV rows: filename, metadata, created date
+        self._exiftool_missing = False  # photos in the run and no exiftool: warned at start and at the end
+        self._exiftool_note_shown = False
         self._csv_paths = {}  # CSV name -> file of this run (chosen on first write)
         self.country = country  # Country of shoot for iStock CSV
         self.shot_speed = shot_speed  # Shot speed for iStock CSV (required by ESP)
@@ -440,6 +455,10 @@ class ProcessingThread(QThread):
         if total == 0:
             self.log_message.emit("[Processing] ERROR: JPEG or video files not found!")
             return
+        # One warning instead of a note under every photo (repeated at the end of the run)
+        self._exiftool_missing = total - video_count > 0 and not exiftool_available()
+        if self._exiftool_missing:
+            self.log_message.emit(f"[Processing] ⚠ {EXIFTOOL_WARNING}")
         
         # Create output folder if it doesn't exist
         self.log_message.emit(f"[Processing] Creating output folder (if not exists): {self.output_folder}")
@@ -562,6 +581,7 @@ class ProcessingThread(QThread):
         
         if not self._stop_requested:
             self.recheck_video_csvs()
+            self.recheck_photo_csvs()
             if 'istock' in self.stocks:
                 self.refine_istock_keywords()
             self.log_message.emit("=" * 80)
@@ -573,6 +593,8 @@ class ProcessingThread(QThread):
             if (self._video_rows or self._photo_rows) and 'istock' in self.stocks:
                 if not self.country:
                     self.log_message.emit("[Processing] ⚠ Country of shoot is empty in the iStock CSV: fill it in Settings or set it in ESP")
+            if self._exiftool_missing:
+                self.log_message.emit(f"[Processing] ⚠ {EXIFTOOL_WARNING}")
             if failed_files:
                 self.log_message.emit(f"[Processing] ⚠ Files skipped (metadata generation failed, run again to retry): {len(failed_files)}")
                 for name, error in failed_files:
@@ -1338,8 +1360,9 @@ class ProcessingThread(QThread):
                     self.log_message.emit(f"    [Write] IPTC metadata written through exiftool")
                 except FileNotFoundError:
                     # If exiftool unavailable, continue with EXIF data
-                    self.log_message.emit(f"    [Write] Note: exiftool not found. Install: brew install exiftool")
-                    self.log_message.emit(f"    [Write] Use only EXIF metadata (some programs may not see)")
+                    if not self._exiftool_note_shown:
+                        self._exiftool_note_shown = True
+                        self.log_message.emit(f"    [Write] Note: {EXIFTOOL_WARNING}")
                 except Exception as e:
                     # Другие ошибки игнорируем
                     self.log_message.emit(f"    [Write] Error writing IPTC through exiftool: {str(e)}")
@@ -1465,30 +1488,46 @@ class ProcessingThread(QThread):
     def recheck_video_csvs(self):
         """Re-checks video CSVs after all clips are described. Stock sites treat equal titles as duplicates,
         so a title already used by another clip is replaced (the first clip keeps it)"""
-        if not self._video_rows:
-            return
-        self.log_message.emit(f"[Recheck] Checking {len(self._video_rows)} video rows for repeated titles...")
-        taken = {row['metadata'].get('title', '').lower() for row in self._video_rows}
+        if self._recheck_titles(self._video_rows, 'video'):
+            self.write_csvs()
+
+    def recheck_photo_csvs(self):
+        """The same for photos. A replaced title is written into the photo file too, so the file, the CSVs
+        and the stock site agree"""
+        for row in self._recheck_titles(self._photo_rows, 'photo'):
+            path = Path(self.output_folder) / row['filename']
+            if path.exists():
+                self.write_metadata_to_image(path, row['metadata'])
+        if self._photo_rows:
+            self.write_csvs()
+
+    def _recheck_titles(self, rows, kind):
+        """Replaces titles repeated within rows (the first row keeps it). Returns the rows that got a new title"""
+        if not rows:
+            return []
+        self.log_message.emit(f"[Recheck] Checking {len(rows)} {kind} rows for repeated titles...")
+        taken = {row['metadata'].get('title', '').lower() for row in rows}
         seen = set()
-        fixed, left = 0, []
-        for row in self._video_rows:
+        changed, left = [], []
+        for row in rows:
             meta = row['metadata']
             title = meta.get('title', '')
             if title.lower() in seen:
                 result = self._make_title_unique(meta, taken)
                 if result:
                     meta['title'], meta['keywords'] = result
+                    meta.pop('istock_keywords', None)  # built from the old keywords: matched again later
                     taken.add(meta['title'].lower())
-                    fixed += 1
+                    changed.append(row)
                     self.log_message.emit(f"    [Recheck] {row['filename']}: '{title}' -> '{meta['title']}'")
                 else:
                     left.append(row['filename'])
                     self.log_message.emit(f"    ⚠ [Recheck] {row['filename']}: could not replace repeated title '{title}'")
             seen.add(meta.get('title', '').lower())
-        if fixed:
-            self.write_csvs()
-        self.log_message.emit(f"[Recheck] Repeated titles replaced: {fixed}" +
-                              (f", left as is: {len(left)}" if left else "") + ("" if fixed or left else " (none found)"))
+        self.log_message.emit(f"[Recheck] Repeated titles replaced: {len(changed)}" +
+                              (f", left as is: {len(left)}" if left else "") +
+                              ("" if changed or left else " (none found)"))
+        return changed
     
     def refine_istock_keywords(self):
         """iStock accepts only terms of the Getty vocabulary: each keyword is replaced by the term it means
@@ -1619,10 +1658,10 @@ class ProcessingThread(QThread):
     def _title_candidates(self, metadata, taken_titles, forbidden_words):
         """Title variants: up to 3 from AI, then the old title with one of the keywords added"""
         if OPENAI_AVAILABLE and self.api_key:
-            prompt = (f"This stock footage title is already used by another clip: \"{metadata.get('title', '')}\".\n"
-                      f"Clip description: {metadata.get('description', '')}\n"
-                      f"Clip keywords: {metadata.get('keywords', '')}\n\n"
-                      f"Write a DIFFERENT title for this clip: 6 to 10 words, English letters and spaces only, "
+            prompt = (f"This stock title is already used by another file: \"{metadata.get('title', '')}\".\n"
+                      f"File description: {metadata.get('description', '')}\n"
+                      f"File keywords: {metadata.get('keywords', '')}\n\n"
+                      f"Write a DIFFERENT title for this file: 6 to 10 words, English letters and spaces only, "
                       f"based on a detail from the keywords that sets this clip apart. "
                       f"Do NOT use any of these words: {', '.join(forbidden_words)}.\n"
                       f"It must not repeat any of these titles: {'; '.join(sorted(taken_titles))}.\n\n"

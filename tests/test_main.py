@@ -814,6 +814,77 @@ class IstockFieldsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(FFMPEG_AVAILABLE, "ffmpeg/ffprobe not installed")
+class PhotoShootDateTest(unittest.TestCase):
+    """created date of a photo for the iStock CSV: EXIF time and zone, else the file name date"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def photo(self, name, ifd=None):
+        from PIL import Image
+        path = Path(self.tmp.name) / name
+        exif = Image.Exif()
+        if ifd:
+            exif[0x8769] = ifd
+        Image.new('RGB', (8, 8)).save(path, 'JPEG', exif=exif)
+        return path
+
+    def test_exif_time_and_zone(self):
+        path = self.photo('IMG_1.jpg', {36867: '2026:12:03 03:33:05', 36880: '+01:00'})
+        self.assertEqual(main.photo_shoot_date(path), '2026-12-03 03:33 +01:00')
+
+    def test_exif_time_without_zone(self):
+        path = self.photo('IMG_2.jpg', {36867: '2026:12:03 03:33:05'})
+        self.assertEqual(main.photo_shoot_date(path), '2026-12-03 03:33')
+
+    def test_no_exif_uses_file_name_date_or_nothing(self):
+        self.assertEqual(main.photo_shoot_date(self.photo('IMG_20260525_101010.jpg')), '05/25/2026')
+        self.assertEqual(main.photo_shoot_date(self.photo('IMG_3.jpg')), '')
+
+    def test_future_exif_date_is_ignored(self):
+        path = self.photo('IMG_4.jpg', {36867: '2999:01:01 00:00:00'})
+        self.assertEqual(main.photo_shoot_date(path), '')
+
+
+class RecheckPhotoTitlesTest(unittest.TestCase):
+    TITLE = "Railway Track Curving Through Sunny Pine Forest"
+
+    def test_repeated_photo_title_is_replaced_and_written_to_the_file(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as out:
+            thread = make_thread(output_folder=out, stocks=['adobe'])
+            for name in ('p0.jpg', 'p1.jpg'):
+                Image.new('RGB', (8, 8)).save(Path(out) / name)
+                thread._photo_rows.append({'filename': name, 'created': '', 'metadata': {
+                    'title': self.TITLE, 'description': "The camera glides along a quiet route amid rugged slopes",
+                    'keywords': "train, rails, tunnel, bridge, cliff, river, gravel, summer"}})
+            thread.write_metadata_to_image = mock.Mock()
+            fake = FakeOpenAI(["Railway Track Approaching Dark Tunnel in Pine Forest"])
+            with mock.patch.object(main, 'OpenAI', fake.client):
+                thread.recheck_photo_csvs()
+            titles = [row['metadata']['title'] for row in thread._photo_rows]
+            self.assertEqual(titles[0], self.TITLE)
+            self.assertNotEqual(titles[1], self.TITLE)
+            self.assertEqual(len({t.lower() for t in titles}), 2)
+            # the new title also goes into the photo file, only for the changed photo
+            thread.write_metadata_to_image.assert_called_once()
+            self.assertEqual(thread.write_metadata_to_image.call_args[0][0].name, 'p1.jpg')
+            with open(thread.csv_path(main.ADOBE_PHOTO_CSV_NAME), newline='', encoding='utf-8') as f:
+                self.assertEqual([r['Title'] for r in csv.DictReader(f)], titles)
+            self.assertIn('Checking 2 photo rows for repeated titles', '\n'.join(thread.logs))
+
+    def test_unique_photo_titles_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as out:
+            thread = make_thread(output_folder=out, stocks=['adobe'])
+            for name, title in (('p0.jpg', 'First Title'), ('p1.jpg', 'Second Title')):
+                thread._photo_rows.append({'filename': name, 'created': '', 'metadata': {'title': title}})
+            thread.write_metadata_to_image = mock.Mock()
+            thread.recheck_photo_csvs()
+            thread.write_metadata_to_image.assert_not_called()
+            self.assertIn('(none found)', '\n'.join(thread.logs))
+
+
 class BatchProcessingTest(unittest.TestCase):
     """End-to-end run() with generated clips and a stubbed AI"""
 
@@ -961,6 +1032,18 @@ class BatchProcessingTest(unittest.TestCase):
         log = '\n'.join(thread.logs)
         self.assertIn('Country of shoot is empty in the iStock CSV', log)
         self.assertIn('No shooting date in file name a_ok.mp4: Date Created set to today', log)
+
+    def test_exiftool_warning_once_at_start_and_end(self):
+        with mock.patch.object(main, 'exiftool_available', return_value=False):
+            thread = self.run_batch(lambda path, info=None: dict(AI_RESPONSE))
+        log = '\n'.join(thread.logs)
+        self.assertEqual(log.count(f"[Processing] ⚠ {main.EXIFTOOL_WARNING}"), 2)  # start and end of the run
+        self.assertEqual(log.count("[Write] Note: exiftool not found"), 1)
+
+    def test_no_exiftool_warning_without_photos_or_with_exiftool(self):
+        with mock.patch.object(main, 'exiftool_available', return_value=True):
+            thread = self.run_batch(lambda path, info=None: dict(AI_RESPONSE))
+        self.assertNotIn(f"[Processing] ⚠ {main.EXIFTOOL_WARNING}", '\n'.join(thread.logs))
 
     def test_istock_not_selected(self):
         thread = self.run_batch(lambda path, info=None: dict(AI_RESPONSE), stocks=['adobe'])
