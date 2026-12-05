@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.19
+
+### Added
+- Photos get an iStock CSV too: `iStock/istock_photos.csv` in the ESP photo template format (`csv-templates/istock-photo-MetadataTemplate.csv`: file name, created date, description, country, brief code, title, keywords). Keywords go through the same Getty vocabulary step as for videos; `created date` is the EXIF shooting date (then the date in the file name, then today with a warning in the log); `country` comes from **Settings > Country of shoot (iStock)**; `brief code` stays empty
+
 ## 1.1.18
 
 ### Added

@@ -68,7 +68,7 @@ def save_api_key(api_key):
         print(f"Failed to save API key to keychain: {e}")
         return False
 
-__version__ = "1.1.18"
+__version__ = "1.1.19"
 
 # Local models removed - using only OpenAI API
 
@@ -104,11 +104,15 @@ ADOBE_PHOTO_CSV_NAME = 'adobe_stock_photos.csv'
 ADOBE_CSV_FIELDS = ['Filename', 'Title', 'Keywords', 'Category', 'Releases']
 # iStock (Getty ESP): Templates > Upload and apply
 ISTOCK_VIDEO_CSV_NAME = 'istock_videos.csv'
+ISTOCK_PHOTO_CSV_NAME = 'istock_photos.csv'
 # Columns and their order come from the ESP template (csv-templates/istock-MetadataTemplate.csv):
 # replace that file if Getty changes the template
 ISTOCK_TEMPLATE_PATH = Path(__file__).resolve().parent / 'csv-templates' / 'istock-MetadataTemplate.csv'
 ISTOCK_DEFAULT_FIELDS = ['file name', 'description', 'title', 'country', 'poster timecode', 'keywords',
                          'shot speed', 'date created']
+# Photos have their own ESP template (csv-templates/istock-photo-MetadataTemplate.csv)
+ISTOCK_PHOTO_TEMPLATE_PATH = Path(__file__).resolve().parent / 'csv-templates' / 'istock-photo-MetadataTemplate.csv'
+ISTOCK_PHOTO_DEFAULT_FIELDS = ['file name', 'created date', 'description', 'country', 'brief code', 'title', 'keywords']
 # ESP values for shot speed; one value for the whole run (Settings)
 SHOT_SPEEDS = ['Real Time', 'Slow Motion', 'Time Lapse']
 # Shutterstock: Portfolio > Not submitted > Upload CSV, photos and videos are separate tabs
@@ -129,7 +133,7 @@ SHUTTERSTOCK_MAX_CATEGORIES = 2
 # Stock sites a CSV can be made for: key -> name in Settings and of its CSV folder in the output folder
 STOCKS = {'adobe': 'Adobe Stock', 'istock': 'iStock', 'shutterstock': 'Shutterstock'}
 CSV_STOCKS = {VIDEO_CSV_NAME: 'adobe', ADOBE_PHOTO_CSV_NAME: 'adobe', ISTOCK_VIDEO_CSV_NAME: 'istock',
-              SHUTTERSTOCK_VIDEO_CSV_NAME: 'shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME: 'shutterstock'}
+              ISTOCK_PHOTO_CSV_NAME: 'istock', SHUTTERSTOCK_VIDEO_CSV_NAME: 'shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME: 'shutterstock'}
 
 
 def free_csv_path(folder, csv_name):
@@ -169,17 +173,18 @@ def shutterstock_row(filename, metadata):
     return [filename, shutterstock_description(metadata), keywords, categories, 'no', 'no', 'no']
 
 
-def load_istock_fields(template_path=ISTOCK_TEMPLATE_PATH):
-    """Header row of the ESP template, ISTOCK_DEFAULT_FIELDS if the template is missing or empty"""
+def load_istock_fields(template_path=ISTOCK_TEMPLATE_PATH, default=ISTOCK_DEFAULT_FIELDS):
+    """Header row of the ESP template, `default` if the template is missing or empty"""
     try:
         with open(template_path, newline='', encoding='utf-8-sig') as f:
             header = [name.strip() for name in next(csv.reader(f), [])]
-        return [name for name in header if name] or ISTOCK_DEFAULT_FIELDS
+        return [name for name in header if name] or default
     except OSError:
-        return ISTOCK_DEFAULT_FIELDS
+        return default
 
 
 ISTOCK_VIDEO_CSV_FIELDS = load_istock_fields()
+ISTOCK_PHOTO_CSV_FIELDS = load_istock_fields(ISTOCK_PHOTO_TEMPLATE_PATH, ISTOCK_PHOTO_DEFAULT_FIELDS)
 
 # Shooting date in camera file names: DJI_20260525104306_..., VID_20260525_..., PXL_2026-05-25...
 FILENAME_DATE_RE = re.compile(r'(?<!\d)(20\d{2})[-_]?(\d{2})[-_]?(\d{2})')
@@ -196,6 +201,21 @@ def shoot_date_from_filename(filename):
         if date <= datetime.now():
             return date.strftime('%m/%d/%Y')
     return ''
+
+
+def photo_shoot_date(path, filename=''):
+    """Shooting date of a photo as MM/DD/YYYY: EXIF DateTimeOriginal (DateTime if there is none),
+    else the date in the file name, '' if neither is there"""
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+        date = datetime.strptime(str(raw)[:10], '%Y:%m:%d')
+        if date <= datetime.now():
+            return date.strftime('%m/%d/%Y')
+    except Exception:
+        pass
+    return shoot_date_from_filename(filename or Path(path).name)
 
 
 def poster_timecode(video_info):
@@ -521,7 +541,8 @@ class ProcessingThread(QThread):
                             self.write_video_csv_row(output_file_path.name, metadata, video_info)
                         else:
                             self.write_metadata_to_image(output_file_path, metadata)
-                            self.add_photo_csv_row(output_file_path.name, metadata)
+                            self.add_photo_csv_row(output_file_path.name, metadata,
+                                                   photo_shoot_date(output_file_path, output_file_path.name))
                         self.log_message.emit(f"  ✓ Metadata written to file")
                     except Exception as e:
                         self.log_message.emit(f"  ⚠ [Processing] Error writing metadata: {str(e)}")
@@ -549,7 +570,7 @@ class ProcessingThread(QThread):
             self.log_message.emit(f"[Processing] Results saved to: {self.output_folder}")
             for csv_name in self.csv_names():
                 self.log_message.emit(f"[Processing] Metadata CSV: {self.csv_path(csv_name)}")
-            if self._video_rows and 'istock' in self.stocks:
+            if (self._video_rows or self._photo_rows) and 'istock' in self.stocks:
                 if not self.country:
                     self.log_message.emit("[Processing] ⚠ Country of shoot is empty in the iStock CSV: fill it in Settings or set it in ESP")
             if failed_files:
@@ -1363,13 +1384,19 @@ class ProcessingThread(QThread):
         added = ', '.join(self.csv_label(name) for name in self.csv_names(photos=False))
         self.log_message.emit(f"    [Write] Video metadata added to {added} (video file is not copied)")
     
-    def add_photo_csv_row(self, filename, metadata):
-        """Adds a photo to the photo CSVs of the selected stock sites: Adobe Stock and Shutterstock
-        (photo metadata is also written into the file itself). iStock has no photo CSV yet"""
+    def add_photo_csv_row(self, filename, metadata, created=''):
+        """Adds a photo to the photo CSVs of the selected stock sites: Adobe Stock, iStock (ESP photo template)
+        and Shutterstock (photo metadata is also written into the file itself)"""
         names = self.csv_names(videos=False, photos=True)
         if not names:
             return
-        self._photo_rows.append({'filename': filename, 'metadata': metadata})
+        if not created:
+            # ESP wants a created date: without it the photo has to be dated by hand
+            created = datetime.now().strftime('%m/%d/%Y')
+            if 'istock' in self.stocks:
+                self.log_message.emit(f"    ⚠ [Write] No shooting date in EXIF or file name of {filename}: "
+                                      f"created date set to today ({created}), change it in ESP if needed")
+        self._photo_rows.append({'filename': filename, 'metadata': metadata, 'created': created})
         self.write_csvs()
         added = ', '.join(self.csv_label(name) for name in names)
         self.log_message.emit(f"    [Write] Photo metadata added to {added}")
@@ -1381,8 +1408,8 @@ class ProcessingThread(QThread):
             names += [name for key, name in (('adobe', VIDEO_CSV_NAME), ('istock', ISTOCK_VIDEO_CSV_NAME),
                                              ('shutterstock', SHUTTERSTOCK_VIDEO_CSV_NAME)) if key in self.stocks]
         if photos and (self._photo_rows or not videos):
-            names += [name for key, name in (('adobe', ADOBE_PHOTO_CSV_NAME), ('shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME))
-                      if key in self.stocks]
+            names += [name for key, name in (('adobe', ADOBE_PHOTO_CSV_NAME), ('istock', ISTOCK_PHOTO_CSV_NAME),
+                                             ('shutterstock', SHUTTERSTOCK_PHOTO_CSV_NAME)) if key in self.stocks]
         return names
     
     def csv_path(self, csv_name):
@@ -1416,11 +1443,18 @@ class ProcessingThread(QThread):
             shutterstock_videos.append(shutterstock_row(row['filename'], meta))
         adobe_photos = [ADOBE_CSV_FIELDS] + [[row['filename'], row['metadata'].get('title', ''),
                                               row['metadata'].get('keywords', ''), '', ''] for row in self._photo_rows]
+        istock_photos = [ISTOCK_PHOTO_CSV_FIELDS]
+        for row in self._photo_rows:
+            meta = row['metadata']
+            values = {'file name': row['filename'], 'created date': row['created'],
+                      'description': meta.get('description', ''), 'country': self.country,
+                      'title': meta.get('title', ''), 'keywords': meta.get('istock_keywords') or meta.get('keywords', '')}
+            istock_photos.append([values.get(name, '') for name in ISTOCK_PHOTO_CSV_FIELDS])
         shutterstock_photos = [SHUTTERSTOCK_CSV_FIELDS] + [shutterstock_row(row['filename'], row['metadata'])
                                                             for row in self._photo_rows]
         # iStock and Shutterstock: line endings as in their templates (\n)
         tables = {VIDEO_CSV_NAME: (adobe, '\r\n'), ADOBE_PHOTO_CSV_NAME: (adobe_photos, '\r\n'),
-                  ISTOCK_VIDEO_CSV_NAME: (istock, '\n'),
+                  ISTOCK_VIDEO_CSV_NAME: (istock, '\n'), ISTOCK_PHOTO_CSV_NAME: (istock_photos, '\n'),
                   SHUTTERSTOCK_VIDEO_CSV_NAME: (shutterstock_videos, '\n'),
                   SHUTTERSTOCK_PHOTO_CSV_NAME: (shutterstock_photos, '\n')}
         for csv_name in self.csv_names():
@@ -1461,11 +1495,12 @@ class ProcessingThread(QThread):
         in this clip ("sleepers" -> "Railroad Tie", "train" -> "Train - Vehicle"), relevant ESP title
         suggestions are added. Candidate terms come from ESP (open ESP tab in Chrome) and are saved
         to istock_vocabulary.json. Adobe Stock CSV keeps the plain keywords"""
-        if not self._video_rows:
+        rows = self._video_rows + self._photo_rows
+        if not rows:
             return
         self.log_message.emit(f"[iStock] Matching keywords to the Getty vocabulary...")
         vocabulary = IstockVocabulary()
-        all_words = [k.strip() for row in self._video_rows
+        all_words = [k.strip() for row in rows
                      for k in row['metadata'].get('keywords', '').split(',') if k.strip()]
         suggestions = {}
         while True:
@@ -1477,7 +1512,7 @@ class ProcessingThread(QThread):
                     self.log_message.emit(f"    [iStock] Looking up {len(missing)} new words in ESP...")
                     vocabulary.update(esp_lookup_words(missing))
                     vocabulary.save()
-                suggestions = esp_title_suggestions([row['metadata'].get('title', '') for row in self._video_rows])
+                suggestions = esp_title_suggestions([row['metadata'].get('title', '') for row in rows])
                 break
             except EspUnavailable as e:
                 # Metadata of all clips is kept: a retry repeats only this step
@@ -1489,7 +1524,7 @@ class ProcessingThread(QThread):
                                       f"Words not in the saved vocabulary stay as is, no title suggestions")
                 break
         unknown_total = set()
-        for row in self._video_rows:
+        for row in rows:
             meta = row['metadata']
             keywords = [k.strip() for k in meta.get('keywords', '').split(',') if k.strip()]
             candidates = {w: vocabulary.candidates(w) for w in keywords if vocabulary.candidates(w)}

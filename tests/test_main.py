@@ -655,11 +655,32 @@ class StockSelectionTest(unittest.TestCase):
         thread, files = self.write(main.STOCKS)
         self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
                                  'Shutterstock/shutterstock_photos.csv',
-                                 'Shutterstock/shutterstock_videos.csv', 'iStock/istock_videos.csv'])
+                                 'Shutterstock/shutterstock_videos.csv', 'iStock/istock_photos.csv',
+                                 'iStock/istock_videos.csv'])
         with open(Path(self.tmp.name) / stock_csv(main.SHUTTERSTOCK_PHOTO_CSV_NAME), newline='', encoding='utf-8') as f:
             rows = list(csv.DictReader(f))
         self.assertEqual([r['Filename'] for r in rows], ['p0.jpg'])
         self.assertEqual(rows[0]['Description'], 'T. D')
+
+    def test_istock_photo_csv(self):
+        thread = make_thread(output_folder=self._tmp_dir(), country='Serbia', stocks=['istock'])
+        thread.add_photo_csv_row('p0.jpg', {'title': 'T', 'description': 'D', 'keywords': 'a, b',
+                                            'istock_keywords': 'Alpha, Beta'}, '05/25/2026')
+        thread.add_photo_csv_row('p1.jpg', dict(self.META))  # no date: today
+        with open(thread.csv_path(main.ISTOCK_PHOTO_CSV_NAME), newline='', encoding='utf-8') as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(list(rows[0]), ['file name', 'created date', 'description', 'country', 'brief code',
+                                         'title', 'keywords'])
+        self.assertEqual(rows[0], {'file name': 'p0.jpg', 'created date': '05/25/2026', 'description': 'D',
+                                   'country': 'Serbia', 'brief code': '', 'title': 'T', 'keywords': 'Alpha, Beta'})
+        self.assertEqual(rows[1]['created date'], main.datetime.now().strftime('%m/%d/%Y'))
+        self.assertEqual(rows[1]['keywords'], 'a, b')
+        self.assertIn('created date set to today', '\n'.join(thread.logs))
+
+    def _tmp_dir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
 
     def test_adobe_photo_csv(self):
         thread, files = self.write(['adobe'], videos=0, photos=2)
@@ -678,7 +699,8 @@ class StockSelectionTest(unittest.TestCase):
 
     def test_no_csv_for_kind_without_files(self):
         thread, files = self.write(main.STOCKS, videos=0)
-        self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Shutterstock/shutterstock_photos.csv'])
+        self.assertEqual(files, ['Adobe Stock/adobe_stock_photos.csv', 'Shutterstock/shutterstock_photos.csv',
+                                 'iStock/istock_photos.csv'])
 
     def test_earlier_csvs_are_kept_new_one_is_numbered(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -879,7 +901,8 @@ class BatchProcessingTest(unittest.TestCase):
         self.assertEqual(output_files(self.output),
                          ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
                                  'Shutterstock/shutterstock_photos.csv',
-                          'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_videos.csv'])
+                          'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_photos.csv',
+                          'iStock/istock_videos.csv'])
         self.assertEqual(before, {p.name: p.stat().st_mtime for p in self.input.iterdir()})
 
         log = '\n'.join(thread.logs)
@@ -966,8 +989,8 @@ class BatchProcessingTest(unittest.TestCase):
         self.assertEqual(output_files(self.output),
                          ['Adobe Stock/adobe_stock_photos.csv', 'Adobe Stock/adobe_stock_videos.csv',
                                  'Shutterstock/shutterstock_photos.csv',
-                          'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_videos.csv',
-                          'iStock/istock_videos_2.csv'])
+                          'Shutterstock/shutterstock_videos.csv', 'e_photo.jpg', 'iStock/istock_photos.csv',
+                          'iStock/istock_photos_2.csv', 'iStock/istock_videos.csv', 'iStock/istock_videos_2.csv'])
         self.assertEqual(len(self.read_csv()), 2)  # earlier CSV is kept as is
         with open(self.output / 'iStock' / 'istock_videos_2.csv', newline='', encoding='utf-8') as f:
             self.assertEqual(len(list(csv.DictReader(f))), 2)
